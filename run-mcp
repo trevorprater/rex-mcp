@@ -1,0 +1,8 @@
+#!/bin/sh
+# A clean stdio boundary. No logging or banners on stdout.
+set -eu
+dir=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin"
+node=$(command -v node) || { echo "Install Node.js 22 or newer." >&2; exit 1; }
+exec /usr/bin/env -i HOME="$HOME" PATH="$PATH" REX_BIN="${REX_BIN:-}" \
+  "$node" "$dir/server.mjs"

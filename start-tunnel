@@ -1,0 +1,62 @@
+#!/bin/sh
+# Foreground launcher. The key is passed to tunnel-client by reference only.
+set -eu
+umask 077
+usage() {
+  echo 'Usage: ./start-tunnel TUNNEL_ID' >&2
+  echo 'Set CONTROL_PLANE_API_KEY or REX_MCP_KEY_FILE (absolute path) first.' >&2
+}
+if [ "$#" -ne 1 ]; then usage; exit 2; fi
+case "$1" in
+  -h|--help) usage; exit 0 ;;
+  tunnel_?*) ;;
+  *) usage; exit 2 ;;
+esac
+
+if [ -n "${REX_MCP_KEY_FILE:-}" ]; then
+  case "$REX_MCP_KEY_FILE" in
+    /*) ;;
+    *) echo 'REX_MCP_KEY_FILE must be an absolute path.' >&2; exit 2 ;;
+  esac
+  if [ ! -f "$REX_MCP_KEY_FILE" ] || [ ! -r "$REX_MCP_KEY_FILE" ] || [ ! -s "$REX_MCP_KEY_FILE" ]; then
+    echo 'The runtime key file must be readable and nonempty.' >&2
+    exit 2
+  fi
+  key_ref="file:$REX_MCP_KEY_FILE"
+  unset CONTROL_PLANE_API_KEY
+elif [ -n "${CONTROL_PLANE_API_KEY:-}" ]; then
+  key_ref=env:CONTROL_PLANE_API_KEY
+else
+  usage
+  exit 2
+fi
+
+dir=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+export PATH
+client=$(command -v "${TUNNEL_CLIENT_BIN:-tunnel-client}") || {
+  echo 'Install OpenAI tunnel-client or set TUNNEL_CLIENT_BIN to its full path.' >&2
+  exit 1
+}
+case "$client" in
+  /*) ;;
+  *) echo 'Use an absolute path for the tunnel client.' >&2; exit 2 ;;
+esac
+if [ ! -d "$dir/node_modules/@modelcontextprotocol/sdk" ]; then
+  echo 'Run npm ci in the rex-mcp checkout before starting a tunnel.' >&2
+  exit 1
+fi
+state="${XDG_STATE_HOME:-$HOME/.local/state}/rex-mcp"
+mkdir -p "$state"
+# The tunnel client parses its command string again. Run from the checkout
+# to avoid putting a path containing spaces or quotes into that string.
+cd "$dir"
+unset OPENAI_API_KEY MCP_COMMAND MCP_SERVER_URL TUNNEL_CLIENT_PROFILE TUNNEL_CLIENT_PROFILE_FILE
+exec "$client" run \
+  --control-plane.tunnel-id "$1" \
+  --control-plane.api-key "$key_ref" \
+  --mcp.command ./run-mcp \
+  --mcp.oauth-discovery disabled \
+  --mcp.stdio-send-initialized-notification \
+  --health.listen-addr 127.0.0.1:0 \
+  --health.url-file "$state/health.url"

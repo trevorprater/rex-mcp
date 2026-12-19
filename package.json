@@ -1,0 +1,27 @@
+{
+  "name": "rex-mcp-server",
+  "version": "0.1.0",
+  "description": "Full Rex terminal control over stdio MCP, with an optional OpenAI Secure MCP Tunnel launcher.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trevorprater/rex-mcp.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "postinstall": "node scripts/prepare-pty.mjs",
+    "check": "node --check server.mjs && node --check rex-cli.mjs && node --check scripts/prepare-pty.mjs && node --check scripts/status.mjs && node --check scripts/smoke.mjs && sh -n run-mcp && sh -n start-tunnel && sh -n run-tunnel-service",
+    "status": "node scripts/status.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "test": "node --test --test-timeout=30000 test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "node-pty": "1.1.0",
+    "zod": "4.6.7"
+  }
+}

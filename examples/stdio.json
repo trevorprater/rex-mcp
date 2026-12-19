@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "rex": {
+      "command": "/absolute/path/to/rex-mcp/run-mcp"
+    }
+  }
+}
