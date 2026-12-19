@@ -39,6 +39,17 @@ switch (args[0]) {
     process.stdout.write('a'.repeat(32_000) + 'out');
     process.stderr.write('b'.repeat(32_000) + 'err');
     break;
+  case 'large-json':
+    process.stdout.write(JSON.stringify({ session_id: 'first', text: '📦'.repeat(18_000) }));
+    break;
+  case 'overflow':
+    process.stdout.write('z'.repeat(1_048_576) + 'final');
+    break;
+  case 'ignore-term':
+    process.on('SIGTERM', () => {});
+    process.stdout.write('ready');
+    setTimeout(() => { process.exitCode = 9; }, 12_000);
+    break;
   case 'wait':
     // Also bound the fixture if a test aborts before sending rex_cli_stop.
     setTimeout(() => { process.exitCode = 9; }, 12_000);

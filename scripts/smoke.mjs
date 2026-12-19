@@ -74,6 +74,124 @@ async function tool(name, args = {}) {
   return reply.structuredContent;
 }
 
+async function eventually(description, check) {
+  const deadline = Date.now() + 5_000;
+  do {
+    if (await check()) return;
+    await delay(75);
+  } while (Date.now() < deadline);
+  assert.fail('Timed out waiting for ' + description);
+}
+
+const cli = (args, options = {}) => tool('rex_cli', { args, ...options });
+const json = async args => JSON.parse((await cli(args)).stdout);
+const capture = async block => (await cli(['capture', '-b', block, '--trim'])).stdout;
+
+async function checkPagedOutput() {
+  const result = await cli(['api', 'list', '--json']);
+  let body = '';
+  let cursor = 0;
+  for (;;) {
+    const page = await tool('rex_cli_output', { jobId: result.outputId, cursor, limit: 24_000 });
+    assert.equal(page.gap, false);
+    assert.equal(page.cursor, cursor);
+    assert.ok(page.nextCursor > cursor, 'No progress reading Rex API help');
+    body += page.text;
+    cursor = page.nextCursor;
+    if (!page.hasMore) break;
+  }
+  assert.ok(body.endsWith(result.stdout));
+  assert.ok(Object.keys(JSON.parse(body)).length > 0, 'Expected a complete API help document');
+}
+
+async function checkExitStatus(session) {
+  const args = ['-s', session, '--keep-open', '--focus=false', '--json', '--shell=none', '--', '/bin/sh', '-c', 'exit 17'];
+  const launched = await cli(['run', ...args]);
+  assert.equal(launched.exitCode, 0);
+  const block = JSON.parse(launched.stdout).block_ids[0];
+  await eventually('the launched command to exit with 17', async () => {
+    const state = await json(['block', 'call', '-b', block, 'process']);
+    return state.last_exit?.exit_code === 17;
+  });
+  const waited = await rpc('tools/call', { name: 'rex_cli', arguments: { args: ['run', '--wait', ...args] } });
+  assert.equal(waited.isError, true);
+  assert.equal(waited.structuredContent.exitCode, 17);
+}
+
+async function checkAgentTools(sessionId, blockId, other) {
+  const { serverId, sessions } = await tool('rex_workspace');
+  const session = sessions.find(s => s.sessionId === sessionId);
+  assert.ok(session?.windows.some(w => w.blocks.some(b => b.blockId === blockId)));
+  const pane = { sessionId, blockId };
+  const { target } = await tool('rex_inspect', pane);
+  const { nextCursor: ifCursor } = await tool('rex_read', pane);
+  const send = { target, ifCursor, requestId: 'smoke-replay', text: 'marker', submit: true, expect: 'read[marker]', timeoutMs: 3000 };
+  assert.equal((await tool('rex_send', send)).state, 'observed');
+  assert.equal((await tool('rex_send', send)).replayed, true);
+  assert.equal((await tool('rex_receipt', { requestId: send.requestId })).state, 'observed');
+  for (const [overrides, code] of [
+    [{ text: 'different' }, 'request_conflict'],
+    [{ requestId: 'smoke-old-screen' }, 'stale_screen'],
+    [{ requestId: 'smoke-echo', expect: 'marker' }, 'ambiguous_echo'],
+  ]) {
+    const rejected = await rpc('tools/call', { name: 'rex_send', arguments: { ...send, ...overrides } });
+    assert.equal(rejected.isError, true);
+    assert.equal(rejected.structuredContent.code, code);
+  }
+  // A later receipt proves the reader processed any duplicated input in order.
+  await cli(['send', '-b', blockId, 'barrier\r']);
+  await eventually('the reader to drain', async () => (await capture(blockId)).includes('read[barrier]'));
+  const { text } = await tool('rex_read', pane);
+  assert.equal(text.split('read[marker]').length - 1, 1);
+  assert.doesNotMatch(await capture(other), /marker|barrier/);
+
+  const run = { serverId, sessionId, command: ['/bin/sh', '-c', 'exit 17'], requestId: 'smoke-exit', waitMs: 3000 };
+  const reply = await rpc('tools/call', { name: 'rex_run', arguments: run });
+  assert.equal(reply.isError, true);
+  assert.equal(reply.structuredContent.state, 'failed');
+  assert.equal(reply.structuredContent.exitCode, 17);
+  assert.ok(reply.structuredContent.blockId);
+
+  const started = await tool('rex_run', { serverId, sessionId, command: ['/bin/sh', '-c', 'exit 0'],
+    requestId: 'smoke-success', waitMs: 0 });
+  const ended = await tool('rex_wait', { sessionId, blockId: started.blockId, condition: 'exit', timeoutMs: 1000 });
+  assert.equal(ended.state, 'completed');
+  assert.equal(ended.exitCode, 0);
+
+  const live = await tool('rex_run', { serverId, sessionId, command: ['/bin/sleep', '30'],
+    requestId: 'smoke-sleep', waitMs: 300 });
+  const where = { sessionId, blockId: live.blockId };
+  const current = await tool('rex_inspect', where);
+  assert.equal(current.foreground.name, 'sleep');
+  const interrupt = await tool('rex_interrupt', { target: current.target, requestId: 'smoke-interrupt' });
+  assert.equal(interrupt.state, 'queued');
+  const exit = await rpc('tools/call', { name: 'rex_wait', arguments: { ...where, timeoutMs: 2500 } });
+  assert.equal(exit.structuredContent.state, 'failed');
+  assert.notEqual(exit.structuredContent.exitCode, 0);
+}
+
+async function checkStaleTarget(sessionId, anchor) {
+  // exec replaces the program without changing the PID or the pane.
+  const { block_ids: [blockId] } = await json(['split', '-b', anchor, '--shell=none', '--json', '--', '/bin/sh', '-c',
+    'echo waiting; read -r line; exec /usr/bin/awk \'{print "next_" $0; fflush()}\'']);
+  await eventually('the initial program', async () => (await capture(blockId)).includes('waiting'));
+  const inspect = () => tool('rex_inspect', { sessionId, blockId });
+  const before = await inspect();
+  await cli(['send', '-b', blockId, 'advance\r']);
+  await eventually('the replacement program', async () => {
+    const after = await inspect();
+    return after.foreground?.name === 'awk' && before.foreground.pid === after.foreground.pid;
+  });
+  const args = { target: before.target, requestId: 'smoke-stale', text: 'stale', submit: true };
+  const rejected = await rpc('tools/call', { name: 'rex_send', arguments: args });
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.structuredContent.state, 'rejected');
+  assert.equal(rejected.structuredContent.code, 'stale_target');
+  await cli(['send', '-b', blockId, 'ok\r']);
+  await eventually('a reply from the replacement program', async () => (await capture(blockId)).includes('next_ok'));
+  assert.doesNotMatch(await capture(blockId), /stale/);
+}
+
 try {
   writeFileSync(config, '');
   writeFileSync(wrapper,
@@ -93,28 +211,50 @@ try {
   assert.equal(hello.serverInfo.name, 'rex-mcp-server');
   await rpc('notifications/initialized');
   const { tools } = await rpc('tools/list');
-  assert.deepEqual(tools.map(t => t.name).sort(), ['rex_cli', 'rex_cli_poll', 'rex_cli_stop', 'rex_status']);
-  assert.equal((await tool('rex_status')).sessionCount, 0);
-  const cli = (args, options = {}) => tool('rex_cli', { args, ...options });
-  const identity = JSON.parse((await cli(['whoami', '--json'])).stdout);
+  for (const name of ['rex_cli', 'rex_cli_poll', 'rex_cli_stop', 'rex_status', 'rex_cli_output', 'rex_workspace',
+    'rex_inspect', 'rex_send', 'rex_read', 'rex_run', 'rex_agent', 'rex_layout', 'rex_interrupt', 'rex_wait', 'rex_watch', 'rex_guide', 'rex_receipt']) {
+    assert.ok(tools.some(t => t.name === name), 'Missing tool ' + name);
+  }
+  const identity = await json(['whoami', '--json']);
   assert.equal(identity.endpoint, 'unix://' + socket, 'Refusing to use any other Rex server');
   assert.equal(identity.pid, children[0].pid);
+  assert.equal((await tool('rex_status')).sessionCount, 0);
+  assert.deepEqual((await tool('rex_workspace')).sessions, []);
+  assert.ok((await tool('rex_guide')).text.includes('Rex'));
+  assert.equal((await tool('rex_watch', { timeoutMs: 200 })).state, 'timeout');
   assert.equal((await cli(['version'], { tty: true })).exitCode, 0);
   const { jobId } = await cli(['events', '--json'], { waitMs: 250 });
   assert.ok(jobId);
-  const created = JSON.parse((await cli(['new', 'Smoke', '--shell=none', '--json', '--', '/bin/cat'])).stdout);
+  // Echoed keystrokes cannot produce a bracketed reply. Focus a different
+  // pane so an accidentally unscoped write also fails this check.
+  const reader = ['--shell=none', '--json', '--', '/bin/sh', '-c',
+    'echo ready; while IFS= read -r line; do printf "read[%s]\\n" "$line"; done'];
+  const created = await json(['new', 'Smoke', ...reader]);
   const block = created.initial_windows[0].block_ids[0];
+  const other = (await json(['split', '-b', block, ...reader])).block_ids[0];
+  assert.notEqual(block, other);
+  const layout = await json(['session', 'inspect', created.session_id, '--json']);
+  assert.equal(layout.windows.find(w => w.window_id === layout.active_window_id)?.focused_block_id, other);
+  for (const pane of [block, other]) {
+    await eventually('the reader to start', async () => (await capture(pane)).includes('ready'));
+  }
   assert.equal((await tool('rex_status')).sessionCount, 1);
-  const events = await tool('rex_cli_poll', { jobId, waitMs: 300 });
-  assert.ok(events.running && events.stdout.includes(created.session_id));
+  await eventually('a session event', async () => {
+    const events = await tool('rex_cli_poll', { jobId, waitMs: 100 });
+    return events.running && events.stdout.includes(created.session_id);
+  });
   const job = await cli(['send', '-b', block], { keepStdinOpen: true, waitMs: 0 });
   const sent = await tool('rex_cli_poll', { jobId: job.jobId, stdin: 'hello from MCP\r', closeStdin: true });
   assert.equal(sent.exitCode, 0);
   assert.equal((await tool('rex_cli_stop', { jobId })).running, false);
-  const captured = await cli(['capture', '-b', block, '--trim']);
-  assert.match(captured.stdout, /hello from MCP/);
+  await eventually('the target reader to acknowledge input', async () => (await capture(block)).includes('read[hello from MCP]'));
+  assert.doesNotMatch(await capture(other), /hello from MCP/);
+  await checkExitStatus(created.session_id);
+  await checkPagedOutput();
+  await checkAgentTools(created.session_id, block, other);
+  await checkStaleTarget(created.session_id, block);
   assert.equal((await tool('rex_status')).sessionCount, 1);
-  console.log('Passed: private Rex server, local OpenAI tunnel proxy, four tools, PTY, stdin, capture and cancellation.');
+  console.log('Passed: private Rex server, local OpenAI tunnel proxy, PTY, cancellation, exit codes, paging, reader replies, replay and stale targets.');
 } finally {
   for (const child of children.reverse()) {
     if (!child.pid || child.exitCode !== null || child.signalCode) continue;

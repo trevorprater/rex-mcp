@@ -58,9 +58,39 @@ test('login launcher uses an external file reference and rejects missing configu
   assert.ok(!result.stdout.includes('dummy-file-value'));
 });
 
+test('both launchers isolate endpoint, profile and raw HTTP debug overrides', t => {
+  const { home, env, invoke } = setup(t);
+  const config = join(home, '.config', 'rex-mcp');
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, 'tunnel-id'), 'tunnel_example\n');
+  writeFileSync(join(config, 'control-plane.key'), 'fake-key', { mode: 0o600 });
+  const stale = {
+    OPENAI_API_KEY: 'unused', OPENAI_ADMIN_KEY: 'unused',
+    TUNNEL_CLIENT_CONFIG: '/stale.yaml', TUNNEL_CLIENT_PROFILE: 'old',
+    TUNNEL_CLIENT_PROFILE_FILE: '/old.yaml', LOG_HTTP_RAW_UNSAFE: 'true',
+    CONTROL_PLANE_BASE_URL: 'https://other.invalid', CONTROL_PLANE_URL_PATH: '/old',
+    CONTROL_PLANE_TUNNEL_BASE_PATH: '/old/tunnels',
+  };
+  // Test for presence by name. Never print environment values or keys.
+  writeFileSync(env.TUNNEL_CLIENT_BIN, `#!/bin/sh
+for key in ${Object.keys(stale).join(' ')}; do
+  if printenv "$key" >/dev/null; then echo "$key"; fi
+done
+test -n "$REX_BIN" || exit 1
+if [ -n "$CONTROL_PLANE_API_KEY" ]; then echo env-key; else echo file-key; fi
+`);
+  const inherited = { ...stale, CONTROL_PLANE_API_KEY: 'fake-runtime-key' };
+  const start = invoke('start-tunnel', ['tunnel_example'], inherited);
+  const login = invoke('run-tunnel-service', [], inherited);
+  assert.equal(start.status, 0, start.stderr);
+  assert.equal(login.status, 0, login.stderr);
+  assert.equal(start.stdout, 'env-key\n');
+  assert.equal(login.stdout, 'file-key\n');
+});
+
 // Verify the child process actually exits, not just that the MCP client disconnects.
-for (const end of ['EOF', 'SIGTERM']) {
-  test(`closing stdio with ${end} stops the owned CLI even when it ignores SIGTERM`, async t => {
+for (const [end, tool] of [['EOF', 'rex_cli'], ['SIGTERM', 'rex_cli'], ['EOF', 'rex_status']]) {
+  test(`closing stdio with ${end} stops ${tool} even when it ignores SIGTERM`, async t => {
     const { home, env } = setup(t);
     const marker = join(home, 'started');
     writeFileSync(env.REX_BIN, `#!/bin/sh
@@ -77,7 +107,7 @@ exec sleep 10
     send(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {},
       clientInfo: { name: 'shutdown-test', version: '1' } });
     send(undefined, 'notifications/initialized', {});
-    send(2, 'tools/call', { name: 'rex_cli', arguments: { args: ['wait'], waitMs: 0 } });
+    send(2, 'tools/call', { name: tool, arguments: tool === 'rex_status' ? {} : { args: ['wait'], waitMs: 0 } });
     for (let i = 0; i < 100 && !existsSync(marker); i++) await delay(50);
     assert.ok(existsSync(marker));
     const pid = Number(readFileSync(marker, 'utf8').trim());

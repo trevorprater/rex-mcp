@@ -1,6 +1,6 @@
 {
   "name": "rex-mcp-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Full Rex terminal control over stdio MCP, with an optional OpenAI Secure MCP Tunnel launcher.",
   "private": true,
   "type": "module",
@@ -14,7 +14,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/prepare-pty.mjs",
-    "check": "node --check server.mjs && node --check rex-cli.mjs && node --check scripts/prepare-pty.mjs && node --check scripts/status.mjs && node --check scripts/smoke.mjs && sh -n run-mcp && sh -n start-tunnel && sh -n run-tunnel-service",
+    "check": "for f in *.mjs scripts/*.mjs test/*.mjs test/fixtures/*.mjs; do node --check \"$f\" || exit 1; done && sh -n run-mcp && sh -n start-tunnel && sh -n run-tunnel-service",
     "status": "node scripts/status.mjs",
     "smoke": "node scripts/smoke.mjs",
     "test": "node --test --test-timeout=30000 test/*.test.mjs"

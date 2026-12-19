@@ -51,7 +51,10 @@ mkdir -p "$state"
 # The tunnel client parses its command string again. Run from the checkout
 # to avoid putting a path containing spaces or quotes into that string.
 cd "$dir"
-unset OPENAI_API_KEY MCP_COMMAND MCP_SERVER_URL TUNNEL_CLIENT_PROFILE TUNNEL_CLIENT_PROFILE_FILE
+# Keep another client's routing or debug settings out of this runtime.
+unset OPENAI_API_KEY OPENAI_ADMIN_KEY MCP_COMMAND MCP_SERVER_URL LOG_HTTP_RAW_UNSAFE
+unset TUNNEL_CLIENT_CONFIG TUNNEL_CLIENT_PROFILE TUNNEL_CLIENT_PROFILE_FILE
+unset CONTROL_PLANE_BASE_URL CONTROL_PLANE_URL_PATH CONTROL_PLANE_TUNNEL_BASE_PATH
 exec "$client" run \
   --control-plane.tunnel-id "$1" \
   --control-plane.api-key "$key_ref" \
